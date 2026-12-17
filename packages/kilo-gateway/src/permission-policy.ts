@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto"
 import { z } from "zod"
 import { readBoundedJson } from "./api/bounded-json.js"
+import { type Edition, spellings } from "./powershell.js"
+
+export { spellings }
 
 // Cloud c791e5778d2ae7785270b6276838ac4fff356682: packages/web-shared/src/lib/organizations/group-policies/permission-policy/policy-v2.md
 const VERSION = 2
@@ -107,11 +110,14 @@ export const MemberPolicySchema = z
 
 export type MemberPolicy = z.infer<typeof MemberPolicySchema>
 export type PolicyAction = z.infer<typeof action>
+/** Private call-site identity. Resource tools supply one server-scoped key per target. */
+export type PolicyTool =
+  | { kind: "mcp"; key: string; url?: string }
+  | { kind: "custom"; key: string; source?: "plugin" | "project" }
 export type PolicyShell = {
-  kind: "bash" | "powershell" | "unsupported"
   commands: readonly string[]
   uncertain: boolean
-}
+} & ({ kind: "bash" | "zsh" | "unsupported" } | { kind: "powershell"; edition: Edition })
 
 type Match = (input: string, pattern: string) => boolean
 type Rule = z.infer<typeof rules>[number]
@@ -133,16 +139,9 @@ function resource(tool: string, input: string) {
   return url ? `${url.host}${url.pathname}${url.search}` : input
 }
 
-export function enforceable(policy: MemberPolicy): boolean {
-  // Shell rules are enforced here; the tool-category evaluators ship later.
-  return (
-    !policy.managed || !policy.policy.agent_permissions?.layers.some((layer) => layer.mcp_tools || layer.custom_tools)
-  )
-}
-
-// Unlike resource globs, shell arguments are case-sensitive even on Windows.
+// Unlike resource globs, tool names, URL paths and shell arguments are case-sensitive even on Windows.
 // A wildcard can cross the command boundary, so fold by input position, not pattern token.
-function glob(input: string, pattern: string, fold: number) {
+function glob(input: string, pattern: string, fold?: number) {
   let pos = 0
   let star = -1
   let retry = 0
@@ -154,7 +153,7 @@ function glob(input: string, pattern: string, fold: number) {
       continue
     }
     const char = input.charAt(i)
-    if (token === "?" || token === char || (i < fold && token.toLowerCase() === char.toLowerCase())) {
+    if (token === "?" || token === char || (i < (fold ?? 0) && token.toLowerCase() === char.toLowerCase())) {
       pos++
       i++
       continue
@@ -164,24 +163,37 @@ function glob(input: string, pattern: string, fold: number) {
     i = ++retry
   }
   // Kilo's final " *" also matches a command with no arguments.
-  return /^\**(?: \*)?$/.test(pattern.slice(pos))
+  return (fold === undefined ? /^\**$/ : /^\**(?: \*)?$/).test(pattern.slice(pos))
 }
 
-// Only trust the built-in's own module qualifier, not a directory with a similar name.
-const cmdlets = new Set<string>()
-for (const [module, names] of Object.entries({
-  core: "get-command get-help invoke-command start-job where-object",
-  management: [
-    "add-content clear-content copy-item get-childitem get-content get-item get-location get-process",
-    "move-item new-item pop-location push-location remove-item rename-item set-content set-location",
-    "start-process stop-process test-path",
-  ].join(" "),
-  utility: "invoke-expression invoke-restmethod invoke-webrequest select-object select-string write-host write-output",
-})) {
-  for (const name of names.split(" ")) {
-    cmdlets.add(name)
-    cmdlets.add(`microsoft.powershell.${module}\\${name}`)
+function endpoint(value?: string) {
+  // URL parsing alone can discard empty credentials, malformed separators or whitespace.
+  if (!value || /[\\\s?#\p{Cc}]|%(?![\da-f]{2})/iu.test(value)) return null
+  const authority = /^https?:\/\/([^/@*]+)(?:\/|$)/i.exec(value)?.at(1)
+  if (!authority || authority.endsWith(":")) return null
+  return URL.parse(value)
+}
+
+function category(layer: PolicyBlock, origin: PolicyTool) {
+  if (origin.kind === "custom") {
+    const block = layer.custom_tools
+    if (!block) return undefined
+    const rule = block.rules.findLast(
+      (rule) => (!rule.source || rule.source === origin.source) && glob(origin.key, rule.pattern),
+    )
+    return rule?.action ?? block.fallback
   }
+  const block = layer.mcp_tools
+  if (!block) return undefined
+  const url = endpoint(origin.url)
+  const rule = block.rules.findLast((rule) => {
+    if (!glob(origin.key, rule.pattern)) return false
+    if (!rule.server) return true
+    if (!url) return false
+    const pattern = new URL(rule.server.url)
+    return url.origin === pattern.origin && glob(url.pathname, pattern.pathname)
+  })
+  return rule?.action ?? block.fallback
 }
 
 function shellDecision(block: PolicyBlock["shell"], shell: PolicyShell | undefined): PolicyAction | undefined {
@@ -191,16 +203,27 @@ function shellDecision(block: PolicyBlock["shell"], shell: PolicyShell | undefin
   const uncertain = shell.uncertain || !shell.commands.length
   const decisions = shell.commands.map((command) => {
     const input = command.replaceAll("\\", "/")
-    const action = (fold: number) =>
-      evaluate(block.rules, input, (text, pattern) => glob(text, pattern.replaceAll("\\", "/"), fold), block.fallback)
-    if (shell.kind !== "powershell") return action(0)
-    const name = command.match(/^(?:\w[\w.-]*\\)?[a-z]\w*-\w+(?=\s|$)/i)?.at(0)
-    if (!name) return action(0)
-    const folded = action(name.length)
-    if (cmdlets.has(name.toLowerCase())) return folded
+    const action = (text: string, fold: number) =>
+      evaluate(block.rules, text, (value, pattern) => glob(value, pattern.replaceAll("\\", "/"), fold))
+    if (shell.kind !== "powershell") return action(input, 0) ?? block.fallback
+    const name = command.match(/^\S+/)?.at(0) ?? ""
+    const names = spellings(name, shell.edition)
+    if (names) {
+      // Each spelling has its own last match. An unmatched sibling must not
+      // introduce a fallback that overrides an explicit rule.
+      const args = input.slice(name.length)
+      const result = names.reduce<PolicyAction | undefined>((value, key) => {
+        // Native targets of one-way aliases (e.g. Unix md -> mkdir) are not indexed.
+        const fold = spellings(key, shell.edition) ? key.length : 0
+        return restrict(value, action(key.replaceAll("\\", "/") + args, fold))
+      }, undefined)
+      return result ?? block.fallback
+    }
+    const literal = action(input, 0) ?? block.fallback
+    if (!/^(?:\w[\w.-]*\\)?[a-z]\w*-\w+$/i.test(name)) return literal
     // An unknown Verb-Noun may be a case-sensitive native executable or a cmdlet.
     // Neither interpretation may grant access that the other would refuse.
-    return restrict(action(0), folded)
+    return restrict(literal, action(input, name.length) ?? block.fallback)
   })
   if (uncertain) return decisions.includes("deny") || block.fallback === "deny" ? "deny" : "ask"
   return decisions.reduce<PolicyAction | undefined>((value, next) => restrict(value, next), undefined) ?? block.fallback
@@ -208,21 +231,28 @@ function shellDecision(block: PolicyBlock["shell"], shell: PolicyShell | undefin
 
 export function decide(
   policy: MemberPolicy,
-  input: { tool: string; resources?: readonly string[]; shell?: PolicyShell },
+  input: { tool: string; resources?: readonly string[]; shell?: PolicyShell; origins?: readonly PolicyTool[] },
   match: Match,
 ): PolicyAction | undefined {
   if (!policy.managed) return undefined
-  if (!enforceable(policy)) return "deny"
   const resources = input.resources?.map((value) => resource(input.tool, value)) ?? []
   let decision: PolicyAction | undefined
-  for (const layer of policy.policy.agent_permissions?.layers ?? []) {
-    const tool = layer.tools && Object.hasOwn(layer.tools, input.tool) ? layer.tools[input.tool] : undefined
+  function exact(layer: PolicyBlock, key: string) {
+    const tool = layer.tools && Object.hasOwn(layer.tools, key) ? layer.tools[key] : undefined
     if (typeof tool === "string") decision = restrict(decision, tool)
     if (typeof tool === "object") {
       if (!resources.length) decision = restrict(decision, tool.fallback)
       for (const path of resources) decision = restrict(decision, evaluate(tool.rules, path, match, tool.fallback))
     }
+  }
+  for (const layer of policy.policy.agent_permissions?.layers ?? []) {
+    exact(layer, input.tool)
     if (input.tool === "bash") decision = restrict(decision, shellDecision(layer.shell, input.shell))
+    for (const origin of input.origins ?? []) {
+      decision = restrict(decision, category(layer, origin))
+      // A custom registration can also have a grouped permission (e.g. write -> edit).
+      if (origin.kind === "custom" && origin.key !== input.tool) exact(layer, origin.key)
+    }
     if (decision === "deny") return decision
   }
   return decision

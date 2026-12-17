@@ -9,6 +9,8 @@ import {
   type MemberPolicy,
   type PolicyEntry,
   type PolicyScope,
+  type PolicyShell,
+  type PolicyTool,
   unrestricted,
 } from "@kilocode/kilo-gateway/permission-policy"
 import fixtures from "./fixtures/permission-policy-v1.json"
@@ -94,18 +96,140 @@ describe("member policy schema and evaluator", () => {
     }
   })
 
-  test("keeps failed-closed tool categories until their evaluators exist", () => {
-    for (const id of ["shared-managed"]) {
-      const parsed = MemberPolicySchema.parse(vector(id))
-      expect(decide(parsed, { tool: "edit" }, match)).toBe("deny")
+  test("applies the shared category vectors only to calls with runtime provenance", () => {
+    const shared = MemberPolicySchema.parse(vector("shared-managed"))
+    const url = "https://mcp.example.com/api/readonly"
+    const mcp = (key: string, url?: string) => ({ kind: "mcp" as const, key, url })
+    const custom = (source?: "plugin" | "project") => ({ kind: "custom" as const, key: "lint_report", source })
+    const call = (origin: PolicyTool, tool = origin.key) => decide(shared, { tool, origins: [origin] }, match)
+    expect(call(mcp("catalog_search", url))).toBe("allow")
+    expect(call(mcp("catalog_search"))).toBe("deny")
+    expect(call(mcp("catalog_search", "https://mcp.example.com/api/other"))).toBe("ask")
+    expect(call(mcp("catalog_private", url))).toBe("deny")
+    expect(call(mcp("catalog_*", url), "list_mcp_resources")).toBe("ask")
+    expect(call(custom("plugin"))).toBe("allow")
+    expect(call(custom("project"))).toBe("ask")
+    expect(call(custom())).toBe("deny")
+    expect(call(mcp("lint_report", url))).toBe("deny")
+    expect(decide(shared, { tool: "lint_report" }, match)).toBeUndefined()
+    expect(decide(shared, { tool: "catalog_search" }, match)).toBeUndefined()
+    expect(decide(layered, { tool: "lint_report", origins: [custom()] }, match)).toBeUndefined()
+    expect(decide(layered, { tool: "catalog_search", origins: [mcp("catalog_search")] }, match)).toBeUndefined()
+    const alias = policy({ schema_version: 2, tools: { edit: "allow", write: "deny" } })
+    expect(decide(alias, { tool: "edit", origins: [{ kind: "custom", key: "write" }] }, match)).toBe("deny")
+  })
+
+  test("matches literal normalized origins and case-sensitive serialized paths without decoding", () => {
+    const parsed = policy({
+      schema_version: 2,
+      mcp_tools: {
+        fallback: "deny",
+        rules: [
+          { pattern: "srv_?et", action: "ask" },
+          { pattern: "srv_get", action: "allow", server: { url: "HTTPS://API.EXAMPLE.TEST:443/A%2FB/*" } },
+          { pattern: "srv_get", action: "deny", server: { url: "https://api.example.test/A%2FB/private" } },
+        ],
+      },
+    })
+    const call = (url: string, key = "srv_get") =>
+      decide(parsed, { tool: key, origins: [{ kind: "mcp", key, url }] }, () => true)
+    const url = "https://api.example.test/A%2FB/public"
+    expect(call(url)).toBe("allow")
+    expect(call(url.replace("public", "private"))).toBe("deny")
+    expect(call(url, "Srv_get")).toBe("deny")
+    expect(call(url, "srv_set")).toBe("ask")
+    expect(call(url, "srv_get_more")).toBe("deny")
+    for (const other of [
+      url.replace("https:", "http:"),
+      url.replace(".test", ".test:444"),
+      url.replace(".test", ".test:"),
+      url.replace(".test", ".test.example.org"),
+      url.replace("A%2FB", "A/B"),
+      url.toLowerCase(),
+      url.replace("//", "//user@"),
+      `${url}?`,
+      `${url}#fragment`,
+      `${url}%zz`,
+      "not an endpoint",
+    ])
+      expect(call(other)).toBe("ask")
+  })
+
+  test("never treats the space before a tool wildcard as optional shell arguments", () => {
+    const parsed = policy({
+      schema_version: 2,
+      custom_tools: { fallback: "deny", rules: [{ pattern: "lint *", action: "allow" }] },
+      mcp_tools: { fallback: "deny", rules: [{ pattern: "* *", action: "allow" }] },
+    })
+    const call = (origin: PolicyTool) => decide(parsed, { tool: origin.key, origins: [origin] }, match)
+    expect(call({ kind: "custom", key: "lint" })).toBe("deny")
+    expect(call({ kind: "custom", key: "lint file" })).toBe("allow")
+    expect(call({ kind: "mcp", key: "catalog_search" })).toBe("deny")
+  })
+
+  test("applies resource rules for both a grouped permission and the registered custom key", () => {
+    const parsed = policy({
+      schema_version: 2,
+      tools: {
+        edit: { rules: [{ pattern: "/review/*", action: "ask" }], fallback: "allow" },
+        write: { rules: [{ pattern: "/secret/*", action: "deny" }], fallback: "allow" },
+      },
+    })
+    const call = (...resources: string[]) =>
+      decide(parsed, { tool: "edit", resources, origins: [{ kind: "custom", key: "write" }] }, match)
+    expect(call("/review/a", "/secret/b")).toBe("deny")
+    expect(call("/review/a")).toBe("ask")
+    expect(call("/other/a")).toBe("allow")
+    expect(call()).toBe("allow")
+  })
+
+  test("keeps the complete server resource key and exact URL origins when applying category rules", () => {
+    const url = "https://catalog.example.test/api"
+    const parsed = policy({
+      schema_version: 2,
+      mcp_tools: {
+        fallback: "allow",
+        rules: [
+          { pattern: "catalog_?", action: "deny" },
+          { pattern: "catalog_*", action: "ask", server: { url } },
+        ],
+      },
+    })
+    const call = (key: string, url?: string) =>
+      decide(parsed, { tool: "read_mcp_resource", origins: [{ kind: "mcp", key, url }] }, match)
+    // The v2 server key is catalog_* (not catalog_). Its final character counts for `?`.
+    expect(call("catalog_*")).toBe("deny")
+    expect(call("catalog_*", url)).toBe("ask")
+    for (const other of [url.replace(".test/", ".test./"), `${url}?a=1`, `${url}#fragment`, `${url}%zz`]) {
+      expect(call("catalog_*", other)).toBe("deny")
+      expect(call("catalog_search", other)).toBe("allow")
     }
-    for (const section of [
-      { mcp_tools: { fallback: "allow", rules: [] } },
-      { custom_tools: { fallback: "allow", rules: [] } },
-    ]) {
-      const parsed = policy({ schema_version: 2, tools: { edit: "allow" } }, { schema_version: 2, ...section })
-      expect(decide(parsed, { tool: "edit" }, match)).toBe("deny")
-    }
+  })
+
+  test("combines category fallbacks, last matches, exact keys, servers and layers by strictness", () => {
+    const parsed = policy(
+      {
+        schema_version: 2,
+        tools: { lookup: "allow", "*": "deny", read_mcp_resource: "ask" },
+        custom_tools: { fallback: "deny", rules: [] },
+        mcp_tools: { fallback: "deny", rules: [{ pattern: "docs_*", action: "allow" }] },
+      },
+      {
+        schema_version: 2,
+        custom_tools: { fallback: "allow", rules: [] },
+        mcp_tools: { fallback: "allow", rules: [{ pattern: "docs_delete", action: "ask" }] },
+      },
+    )
+    const docs = { kind: "mcp", key: "docs_*" } as const
+    expect(decide(parsed, { tool: "lookup", origins: [{ kind: "custom", key: "lookup" }] }, match)).toBe("deny")
+    expect(decide(parsed, { tool: "list_mcp_resources", origins: [docs] }, match)).toBe("allow")
+    expect(decide(parsed, { tool: "read_mcp_resource", origins: [docs] }, match)).toBe("ask")
+    expect(decide(parsed, { tool: "docs_delete", origins: [{ ...docs, key: "docs_delete" }] }, match)).toBe("ask")
+    const origins = [docs, { ...docs, key: "other_*" }]
+    expect(decide(parsed, { tool: "list_mcp_resources", origins }, match)).toBe("deny")
+    const deny = policy({ schema_version: 2, mcp_tools: { fallback: "deny", rules: [] } })
+    expect(decide(deny, { tool: "list_mcp_resources", origins: [docs] }, match)).toBe("deny")
+    expect(decide(deny, { tool: "docs_search", origins: [{ ...docs, key: "docs_search" }] }, match)).toBe("deny")
   })
 
   test("evaluates the shared shell block across enabled interpreters and refuses unsupported ones", () => {
@@ -128,6 +252,7 @@ describe("member policy schema and evaluator", () => {
     const ps = (id: string) => shell(id)
     const psShell = (commands: string[], uncertain = false) => ({
       kind: "powershell" as const,
+      edition: "unix" as const,
       commands,
       uncertain,
     })
@@ -173,13 +298,117 @@ describe("member policy schema and evaluator", () => {
     ["*Get-Widget*", "GET-WIDGET Internal", "deny"],
     ["Get-Content C:/Data/*", "GET-CONTENT C:\\Data\\Secret", "deny"],
     ["Get-Content C:/Data/*", "GET-CONTENT C:\\data\\Secret", "allow"],
+    ["Get-ChildItem*Internal *", "GCI Internal", "deny"],
+    ["G?I*Internal *", "Get-ChildItem internal", "allow"],
+    ["G?I*Internal *", "Get-ChildItem Internal", "deny"],
+    ["gci *", "Microsoft.PowerShell.Management\\GET-CHILDITEM", "deny"],
+    ["Microsoft.PowerShell.Management\\Get-ChildItem *", "Get-ChildItem Secret", "deny"],
+    ["Microsoft.PowerShell.Management\\Get-ChildItem *", "GCI Secret", "deny"],
+    ["Microsoft.PowerShell.Management\\gci *", "Get-ChildItem Secret", "allow"],
+    ["Get-Clipboard *", "Microsoft.PowerShell.Management\\GCB", "deny"],
+    ["Microsoft.PowerShell.Management\\GCB *", "Microsoft.PowerShell.Management\\Get-Clipboard", "deny"],
+    ["Get-ChildItem *", "Microsoft.PowerShell.Management\\gci", "allow"],
+    ["gci *", "Other.Module\\Get-ChildItem", "allow"],
+    ["Get-ChildItem *", "gci.exe Internal", "allow"],
+    ["Get-ChildItem *", ".\\gci Internal", "allow"],
+    ["Get-ChildItem *", "bin/gci Internal", "allow"],
+    ["Get-ChildItem *", "C:\\bin\\gci Internal", "allow"],
+    ["Get-ChildItem *", "gci-extra Internal", "allow"],
+    ["mkdir *", "MD Folder", "deny"],
+    ["md *", "mkdir Folder", "allow"],
   ])("PowerShell rule %s matches by input position in %s", (pattern, command, expected) => {
     const parsed = policy({
       schema_version: 2,
       shell: { allowed_shells: ["powershell"], fallback: "allow", rules: [{ pattern, action: "deny" }] },
     })
-    const shell = { kind: "powershell" as const, commands: [command], uncertain: false }
+    const shell: PolicyShell = { kind: "powershell", edition: "unix", commands: [command], uncertain: false }
     expect(decide(parsed, { tool: "bash", shell }, match)).toBe(expected)
+  })
+
+  test("a qualified cmdlet deny overrides an exported alias allow for every spelling", () => {
+    const rules = [
+      { pattern: "Microsoft.PowerShell.Management\\Get-Clipboard *", action: "deny" },
+      { pattern: "gcb *", action: "allow" },
+    ]
+    const parsed = policy({ schema_version: 2, shell: { allowed_shells: ["powershell"], fallback: "deny", rules } })
+    for (const name of [
+      "gcb",
+      "Get-Clipboard",
+      "Microsoft.PowerShell.Management\\gcb",
+      "Microsoft.PowerShell.Management\\Get-Clipboard",
+    ]) {
+      const shell: PolicyShell = { kind: "powershell", edition: "unix", commands: [name], uncertain: false }
+      expect(decide(parsed, { tool: "bash", shell }, match)).toBe("deny")
+    }
+  })
+
+  test("PowerShell folds aliases but not their native application targets", () => {
+    const run = (edition: "unix" | "desktop", command: string, pattern: string) => {
+      const rules = [{ pattern, action: "allow" }]
+      const parsed = policy({ schema_version: 2, shell: { allowed_shells: ["powershell"], fallback: "deny", rules } })
+      const shell: PolicyShell = { kind: "powershell", edition, commands: [command], uncertain: false }
+      return decide(parsed, { tool: "bash", shell }, match)
+    }
+    expect(run("unix", "mkdir Folder", "MKDIR *")).toBe("deny")
+    expect(run("unix", "md Folder", "MKDIR *")).toBe("deny")
+    expect(run("unix", "Md Folder", "mkdir *")).toBe("allow")
+    expect(run("unix", "mD Folder", "MD *")).toBe("allow")
+    expect(run("desktop", "ise", "POWERSHELL_ISE.EXE")).toBe("deny")
+  })
+
+  test.each(["GCI", "dir", "get-CHILDitem", "Microsoft.PowerShell.Management\\Get-ChildItem"])(
+    "applies last match per spelling and the strictest explicit result before fallback for %s",
+    (name) => {
+      const shell: PolicyShell = {
+        kind: "powershell",
+        edition: "unix",
+        commands: [`${name} Internal`],
+        uncertain: false,
+      }
+      const run = (fallback: string, ...entries: [string, string][]) => {
+        const rules = entries.map(([pattern, action]) => ({ pattern, action }))
+        const parsed = policy({ schema_version: 2, shell: { allowed_shells: ["powershell"], fallback, rules } })
+        return decide(parsed, { tool: "bash", shell }, match)
+      }
+      expect(run("deny", ["dir *", "allow"])).toBe("allow")
+      expect(run("deny", ["Get-ChildItem *", "ask"])).toBe("ask")
+      expect(run("deny", ["gci *", "deny"], ["GCI Internal", "allow"])).toBe("allow")
+      expect(run("allow", ["dir *", "ask"], ["gci *", "allow"])).toBe("ask")
+      expect(run("allow", ["gci *", "deny"], ["Get-ChildItem *", "allow"])).toBe("deny")
+      expect(run("allow", ["Get-ChildItem *", "deny"], ["dir *", "allow"])).toBe("deny")
+      expect(run("deny", ["gci Other", "allow"])).toBe("deny")
+    },
+  )
+
+  test.each([
+    ["ls", "Get-ChildItem", "windows"],
+    ["cat", "Get-Content", "windows"],
+    ["rm", "Remove-Item", "windows"],
+    ["curl", "Invoke-WebRequest", "desktop"],
+    ["wget", "Invoke-WebRequest", "desktop"],
+    ["sc", "Set-Content", "desktop"],
+  ])("only recognizes %s as %s in the corresponding PowerShell runtimes", (alias, cmdlet, profile) => {
+    const run = (shell: PolicyShell, name: string) =>
+      decide(
+        policy({
+          schema_version: 2,
+          shell: {
+            allowed_shells: ["bash", "powershell"],
+            fallback: "deny",
+            rules: [{ pattern: name, action: "allow" }],
+          },
+        }),
+        { tool: "bash", shell },
+        match,
+      )
+    for (const edition of ["desktop", "windows", "unix"] as const) {
+      const ps = (name: string) => ({ kind: "powershell" as const, edition, commands: [name], uncertain: false })
+      const expected = edition === "desktop" || edition === profile ? "allow" : "deny"
+      expect(run(ps(alias.toUpperCase()), cmdlet)).toBe(expected)
+      expect(run(ps(cmdlet), alias)).toBe(expected)
+      expect(run(ps(`${alias}.exe`), cmdlet)).toBe("deny")
+    }
+    expect(run({ kind: "bash", commands: [alias], uncertain: false }, cmdlet)).toBe("deny")
   })
 
   test("shell rules preserve native executable and argument case even with a case-insensitive resource matcher", () => {
@@ -196,8 +425,10 @@ describe("member policy schema and evaluator", () => {
     })
     for (const kind of ["bash", "powershell"] as const) {
       const run = (command: string) =>
-        decide(parsed, { tool: "bash", shell: { kind, commands: [command], uncertain: false } }, (input, pattern) =>
-          match(input, pattern, true),
+        decide(
+          parsed,
+          { tool: "bash", shell: { kind, edition: "unix", commands: [command], uncertain: false } },
+          (input, pattern) => match(input, pattern, true),
         )
       expect(run("git branch -d feature")).toBe("allow")
       expect(run("git branch -D feature")).toBe("deny")
