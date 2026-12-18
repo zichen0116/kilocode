@@ -1,5 +1,11 @@
 # Changelog
 
+## 7.9.4
+
+### Patch Changes
+
+- [#17283](https://github.com/Kilo-Org/kilocode/pull/17283) [`37c41e3`](https://github.com/Kilo-Org/kilocode/commit/37c41e33a65578c2d701c3ea176590f606ec2c42) - Move background agents and to-do progress to the chat toolbar and open their details in native IntelliJ popups.
+
 ## 7.10.0
 
 ### Minor Changes
@@ -835,6 +841,13 @@
 - [#12059](https://github.com/Kilo-Org/kilocode/pull/12059) [`8ea3f10`](https://github.com/Kilo-Org/kilocode/commit/8ea3f10495e28c8a131b805d51f8f7524895148b) - Increase spacing before non-initial user prompts in the JetBrains session transcript.
 
 ## [Unreleased]
+
+## [7.2.1-rc.19] - 2026-12-18
+
+### Fixed
+
+- Enforce organization-managed MCP policy in experimental code mode, so scripted MCP calls are evaluated per call at the same permission boundary as direct calls instead of refusing all scripts.
+- Retry DPoP-authenticated account requests once when the server responds with a `DPoP-Nonce` challenge (RFC 9449).
 
 ## [7.2.1-rc.17] - 2026-12-17
 

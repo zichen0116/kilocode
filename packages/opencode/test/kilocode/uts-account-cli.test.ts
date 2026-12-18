@@ -246,6 +246,7 @@ function environment(home: string) {
     XDG_CACHE_HOME: join(home, "cache"),
     XDG_STATE_HOME: join(home, "state"),
     XDG_DATA_HOME: join(home, "data"),
+    KILO_TEST_HOME: home,
     KILO_CLI_UTS_ENVIRONMENT: "development",
     KILO_CLI_UTS_DEV_ISSUER: issuer,
     KILO_CLI_UTS_DEV_PROFILE: profile,
@@ -342,6 +343,61 @@ function seedOldConfig(home: string) {
   return file
 }
 
+const scoped = Effect.fn("test.scopedPolicy")(function* (home: string) {
+  const fixture = MemberPolicySchema.parse(contract.responses.find((entry) => entry.id === "shared-managed")?.data)
+  const neutral = contract.responses.find((entry) => entry.id === "unmanaged-v1")?.data
+  const layer = fixture.managed ? fixture.policy.agent_permissions?.layers.at(0) : undefined
+  if (!neutral || !layer?.shell || !layer.mcp_tools || !layer.custom_tools) {
+    throw new Error("Missing shared policy fixture")
+  }
+  const org = fixture.organization_id
+  const env = { ...environment(home), KILO_ORG_ID: "", KILO_ORGANIZATION_SCOPE: "", KILO_ORGANIZATION_ID: "" }
+  const dir = accountLocation(process.platform, env, home).dir
+  const factory = fileCredentials(dir)
+  const key = generateKeyPairSync("ec", { namedCurve: "prime256v1" })
+    .privateKey.export({ type: "pkcs8", format: "der" })
+    .toString("base64url")
+  const sub = "policy-reader-fixture"
+  const grant = (org?: string) => {
+    const sid = randomUUID()
+    const refresh =
+      "kilo_rt_" +
+      Buffer.from(sid.replaceAll("-", ""), "hex").toString("base64url") +
+      randomBytes(32).toString("base64url")
+    grants.set(refresh, { sub, sid, org })
+    return { sub, sid, key, refresh, ...(org && { org }) }
+  }
+  const account = grant()
+  const policy = { ...grant(org), org }
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      grants.delete(account.refresh)
+      grants.delete(policy.refresh)
+      for (const [token, subject] of subjects) {
+        if (subject !== sub) continue
+        subjects.delete(token)
+        policyTokens.delete(token)
+      }
+      policies.delete(org)
+    }),
+  )
+  yield* Effect.promise(() =>
+    withAccountStore(
+      dir,
+      "development",
+      async (store) => {
+        store.verify(sub)
+        await store.rememberPolicy(policy)
+        await store.write({ phase: "active", grant: account, policy })
+      },
+      factory,
+      async () => ({ name: "file", factory }),
+    ),
+  )
+
+  return { env, org, fixture, layer, neutral }
+})
+
 if (process.platform !== "win32") {
   cliIt.live(
     "allows local shell admission but refuses unresolved organization scope",
@@ -433,61 +489,6 @@ if (process.platform !== "win32") {
     90_000,
   )
 
-  const scoped = Effect.fn("test.scopedPolicy")(function* (home: string) {
-    const fixture = MemberPolicySchema.parse(contract.responses.find((entry) => entry.id === "shared-managed")?.data)
-    const neutral = contract.responses.find((entry) => entry.id === "unmanaged-v1")?.data
-    const layer = fixture.managed ? fixture.policy.agent_permissions?.layers.at(0) : undefined
-    if (!neutral || !layer?.shell || !layer.mcp_tools || !layer.custom_tools) {
-      throw new Error("Missing shared policy fixture")
-    }
-    const org = fixture.organization_id
-    const env = { ...environment(home), KILO_ORG_ID: "", KILO_ORGANIZATION_SCOPE: "", KILO_ORGANIZATION_ID: "" }
-    const dir = accountLocation(process.platform, env, home).dir
-    const factory = fileCredentials(dir)
-    const key = generateKeyPairSync("ec", { namedCurve: "prime256v1" })
-      .privateKey.export({ type: "pkcs8", format: "der" })
-      .toString("base64url")
-    const sub = "policy-reader-fixture"
-    const grant = (org?: string) => {
-      const sid = randomUUID()
-      const refresh =
-        "kilo_rt_" +
-        Buffer.from(sid.replaceAll("-", ""), "hex").toString("base64url") +
-        randomBytes(32).toString("base64url")
-      grants.set(refresh, { sub, sid, org })
-      return { sub, sid, key, refresh, ...(org && { org }) }
-    }
-    const account = grant()
-    const policy = { ...grant(org), org }
-    yield* Effect.addFinalizer(() =>
-      Effect.sync(() => {
-        grants.delete(account.refresh)
-        grants.delete(policy.refresh)
-        for (const [token, subject] of subjects) {
-          if (subject !== sub) continue
-          subjects.delete(token)
-          policyTokens.delete(token)
-        }
-        policies.delete(org)
-      }),
-    )
-    yield* Effect.promise(() =>
-      withAccountStore(
-        dir,
-        "development",
-        async (store) => {
-          store.verify(sub)
-          await store.rememberPolicy(policy)
-          await store.write({ phase: "active", grant: account, policy })
-        },
-        factory,
-        async () => ({ name: "file", factory }),
-      ),
-    )
-
-    return { env, org, fixture, layer, neutral }
-  })
-
   cliIt.live(
     "serves scoped v2 policy and refuses unenforceable session work before shell dispatch",
     ({ home, llm, opencode }) =>
@@ -578,12 +579,12 @@ if (process.platform !== "win32") {
             .filter((part) => part.type === "tool" && part.tool === "bash")
             .map((part) => part.state)
         })
-        const probe = Effect.fn("probe")(function* () {
+        const probe = Effect.fn("probe")(function* (command = "print -r -- ${(U):-hello}") {
           const session = yield* req("/session", {})
           const id = session.body.id
           if (typeof id !== "string") throw new Error("Missing probe session ID")
           yield* llm.reset // A rejected permission may leave the final text reply queued.
-          yield* llm.tool("bash", { command: "print -r -- ${(U):-hello}", description: "Check default zsh" })
+          yield* llm.tool("bash", { command, description: "Check the selected shell" })
           yield* llm.text("Done")
           const result = yield* req(`/session/${id}/message`, {
             agent: "code",
@@ -597,8 +598,27 @@ if (process.platform !== "win32") {
           tag = '"disabled-zsh"'
           body = docs({ shell: { ...layer.shell, allowed_shells: ["bash"] } })
           expect(yield* reload()).toMatchObject({ status: 200 })
-          expect(yield* probe()).toMatchObject({ status: "error", metadata: { managedPermission: { reason: "denied" } } })
+          expect(yield* probe()).toMatchObject({
+            status: "error",
+            error: "zsh is blocked by your organization's policy.",
+            metadata: {
+              managedPermission: { reason: "denied", denial: { reason: "shell", subject: "shell" } },
+            },
+          })
         }
+
+        tag = '"deny-shell-fallback"'
+        body = docs({
+          shell: { ...layer.shell, allowed_shells: [mac ? "zsh" : "bash"], fallback: "deny", rules: [] },
+        })
+        expect(yield* reload()).toMatchObject({ status: 200 })
+        expect(yield* probe("pwd")).toMatchObject({
+          status: "error",
+          error: `Command "pwd" is blocked by your organization's fallback policy.`,
+          metadata: {
+            managedPermission: { reason: "denied", denial: { reason: "fallback", subject: "command" } },
+          },
+        })
 
         // Category restrictions must not recategorize or block a built-in shell call.
         tag = '"supported-tools"'
@@ -660,7 +680,16 @@ if (process.platform !== "win32") {
           "30 seconds",
         )
         expect(yield* tools(eid)).toMatchObject([
-          { input: { command: denied }, status: "error", metadata: { managedPermission: { reason: "denied" } } },
+          {
+            input: { command: denied },
+            status: "error",
+            error: mac
+              ? "Command is blocked by your organization's policy."
+              : `Command "${denied}" is blocked by your organization's policy.`,
+            metadata: {
+              managedPermission: { reason: "denied", denial: { reason: "rule", subject: "command" } },
+            },
+          },
           { input: { command: "touch ./policy-e2e-allowed.txt" }, status: "completed" },
           { input: { command: uncertain }, status: "error" },
         ])
@@ -705,7 +734,7 @@ if (process.platform !== "win32") {
   )
 
   cliIt.live(
-    "serves scoped v2 policy on direct MCP, resource, plugin and project tool dispatch",
+    "serves scoped v2 policy on direct and code-mode MCP, resource, plugin and project tool dispatch",
     ({ home, llm, opencode }) =>
       Effect.gen(function* () {
         const { org, fixture, env } = yield* scoped(home)
@@ -809,37 +838,35 @@ if (process.platform !== "win32") {
             ),
           ]),
         )
-        const server = yield* opencode.serve({
-          hostname: "127.0.0.1",
-          env: {
-            ...env,
-            KILO_DISABLE_PROJECT_CONFIG: "0",
-            KILO_PURE: "0",
-            KILO_EXPERIMENTAL_MCP_APPS: "1",
-            KILO_TEST_MANAGED_CONFIG_DIR: managed,
-            KILO_CONFIG_CONTENT: JSON.stringify({
-              ...testProviderConfig(llm.url),
-              model: "test/test-model",
-              permission: {
-                "*": "allow",
-                catalog_local_ask: "ask",
-                catalog_local_deny: "deny",
+        const runtime = {
+          ...env,
+          KILO_DISABLE_PROJECT_CONFIG: "0",
+          KILO_PURE: "0",
+          KILO_EXPERIMENTAL_MCP_APPS: "1",
+          KILO_TEST_MANAGED_CONFIG_DIR: managed,
+          KILO_CONFIG_CONTENT: JSON.stringify({
+            ...testProviderConfig(llm.url),
+            model: "test/test-model",
+            permission: {
+              "*": "allow",
+              catalog_local_ask: "ask",
+              catalog_local_deny: "deny",
+            },
+            plugin: [pathToFileURL(plugin).href],
+            mcp: {
+              catalog: { type: "remote", url, oauth: false },
+              other: { type: "remote", url: new URL("/other", peer.url).href, oauth: false },
+              local: {
+                type: "local",
+                command: [process.execPath, join(import.meta.dir, "../fixture/mcp-lifecycle-stdio.ts")],
               },
-              plugin: [pathToFileURL(plugin).href],
-              mcp: {
-                catalog: { type: "remote", url, oauth: false },
-                other: { type: "remote", url: new URL("/other", peer.url).href, oauth: false },
-                local: {
-                  type: "local",
-                  command: [process.execPath, join(import.meta.dir, "../fixture/mcp-lifecycle-stdio.ts")],
-                },
-              },
-            }),
-          },
-        })
-        const req = (path: string, body?: object) =>
+            },
+          }),
+        }
+        const server = yield* opencode.serve({ hostname: "127.0.0.1", env: runtime })
+        const request = (base: string, path: string, body?: object) =>
           Effect.promise(async () => {
-            const res = await fetch(server.url + path, {
+            const res = await fetch(base + path, {
               headers: { "x-kilo-directory": dir, "content-type": "application/json" },
               ...(body && { method: "POST", body: JSON.stringify(body) }),
               signal: AbortSignal.timeout(15_000),
@@ -847,6 +874,7 @@ if (process.platform !== "win32") {
             expect(res.ok).toBe(true)
             return res.status === 204 ? undefined : await res.json()
           })
+        const req = (path: string, body?: object) => request(server.url, path, body)
         const session = yield* req("/session", {})
         const steps = [
           ["catalog_search", {}, true],
@@ -949,6 +977,69 @@ if (process.platform !== "win32") {
           "/approved:review",
         ])
         calls.length = 0
+        const scripted = yield* opencode.serve({
+          hostname: "127.0.0.1",
+          env: { ...runtime, KILO_EXPERIMENTAL_CODE_MODE: "1" },
+        })
+        const codeReq = (path: string, body?: object) => request(scripted.url, path, body)
+        const code = yield* codeReq("/session", {})
+        yield* llm.tool("execute", {
+          code: `
+            const results = {}
+            try { results.search = await tools.catalog.search({}) } catch (e) { results.search = e.message }
+            try { results.private = await tools.catalog.private({}) } catch (e) { results.private = e.message }
+            try { results.other = await tools.other.search({}) } catch (e) { results.other = e.message }
+            results.review = await tools.catalog.review({})
+            return results
+          `,
+        })
+        yield* llm.text("Done")
+        yield* codeReq(`/session/${code.id}/prompt_async`, {
+          agent: "code",
+          model: { providerID: "test", modelID: "test-model" },
+          parts: [{ type: "text", text: "Check scripted tool permissions" }],
+        })
+        const prompt = yield* pollWithTimeout(
+          codeReq("/permission").pipe(
+            Effect.map((requests: { id: string; sessionID: string; permission: string }[]) =>
+              requests.find((item) => item.sessionID === code.id && item.permission === "catalog_review"),
+            ),
+          ),
+          "Timed out waiting for the scripted managed approval",
+          "30 seconds",
+        )
+        expect(prompt).toMatchObject({
+          permission: "catalog_review",
+          managed: { revision: fixture.revision },
+          always: [],
+        })
+        expect(JSON.stringify(prompt)).not.toContain(url)
+        expect(calls).toEqual(["/approved:search"])
+        const endpoint = `/permission/${prompt.id}/reply`
+        expect(yield* codeReq(endpoint, { reply: "once" })).toBe(false)
+        expect(yield* codeReq(endpoint, { reply: "always", interactive: true })).toBe(false)
+        expect(yield* codeReq(endpoint, { reply: "once", interactive: true })).toBe(true)
+        yield* pollWithTimeout(
+          codeReq("/session/status").pipe(
+            Effect.map((result) => (!result[code.id] || result[code.id].type === "idle" ? true : undefined)),
+          ),
+          "Timed out waiting for scripted tool completion",
+          "30 seconds",
+        )
+        const transcript: { parts: { type: string; tool: string; state: { status: string; output: string } }[] }[] =
+          yield* codeReq(`/session/${code.id}/message`)
+        const executed = transcript
+          .flatMap((message) => message.parts)
+          .find((part) => part.type === "tool" && part.tool === "execute")
+        expect(executed?.state.status).toBe("completed")
+        expect(JSON.parse(executed?.state.output ?? "{}")).toMatchObject({
+          search: "confirmed",
+          private: `Tool "catalog_private" is blocked by your organization's policy.`,
+          other: `Tool "other_search" is blocked by your organization's fallback policy.`,
+          review: "confirmed",
+        })
+        expect(calls).toEqual(["/approved:search", "/approved:review"])
+        calls.length = 0
         const widget = (name: string, target = "catalog") =>
           Effect.promise(async () => {
             const response = await fetch(`${server.url}/experimental/mcp/call-tool`, {
@@ -957,23 +1048,44 @@ if (process.platform !== "win32") {
               body: JSON.stringify({ server: target, name }),
               signal: AbortSignal.timeout(15_000),
             })
-            await response.body?.cancel()
-            return response.status
+            const text = await response.text()
+            const body: unknown = text ? JSON.parse(text) : undefined
+            return { status: response.status, body }
           })
-        expect(yield* widget("search")).toBe(200)
-        expect(yield* widget("private")).toBe(400)
-        expect(yield* widget("review")).toBe(400)
-        expect(yield* widget("search", "other")).toBe(400)
-        expect(yield* widget("review.now")).toBe(400)
-        expect(yield* widget("local_ask")).toBe(400)
-        expect(yield* widget("local_deny")).toBe(400)
-        expect(yield* widget("local_agent")).toBe(400)
+        expect(yield* widget("search")).toMatchObject({ status: 200 })
+        const explicit = yield* widget("private")
+        expect(explicit).toEqual({
+          status: 200,
+          body: {
+            content: [
+              { type: "text", text: `Tool "catalog_private" is blocked by your organization's policy.` },
+            ],
+            isError: true,
+          },
+        })
+        const fallback = yield* widget("search", "other")
+        expect(fallback).toEqual({
+          status: 200,
+          body: {
+            content: [
+              { type: "text", text: `Tool "other_search" is blocked by your organization's fallback policy.` },
+            ],
+            isError: true,
+          },
+        })
+        expect(JSON.stringify([explicit, fallback])).not.toContain(url)
+        expect(JSON.stringify([explicit, fallback])).not.toContain("catalog_*")
+        expect(yield* widget("review")).toMatchObject({ status: 400 })
+        expect(yield* widget("review.now")).toMatchObject({ status: 400 })
+        expect(yield* widget("local_ask")).toMatchObject({ status: 400 })
+        expect(yield* widget("local_deny")).toMatchObject({ status: 400 })
+        expect(yield* widget("local_agent")).toMatchObject({ status: 400 })
         expect(calls).toEqual(["/approved:search"])
         manual = true
         tag = '"tools-manual"'
         yield* req("/instance/reload", {})
         expect(yield* req("/permission/policy")).toMatchObject({ client_configuration: { disable_auto_approve: true } })
-        expect(yield* widget("search")).toBe(400)
+        expect(yield* widget("search")).toMatchObject({ status: 400 })
         expect(calls).toEqual(["/approved:search"])
         expect(existsSync(join(dir, "file"))).toBe(true)
         expect(existsSync(join(dir, "plugin"))).toBe(true)
@@ -982,6 +1094,193 @@ if (process.platform !== "win32") {
         expect(existsSync(join(dir, "global"))).toBe(false)
       }),
     90_000,
+  )
+}
+
+if (process.platform === "win32") {
+  cliIt.live(
+    "serves scoped v2 policy on native Windows PowerShell",
+    ({ home, llm, opencode }) =>
+      Effect.gen(function* () {
+        const shell = Bun.which("powershell.exe")
+        if (!shell) throw new Error("Native Windows PowerShell is required for managed policy integration tests")
+        const { env, org, fixture, neutral } = yield* scoped(home)
+        let body: unknown = {
+          ...fixture,
+          policy: {
+            ...fixture.policy,
+            client_configuration: {
+              ...fixture.policy.client_configuration,
+              disable_telemetry: true,
+            },
+          },
+        }
+        let tag = '"powershell"'
+        const seen: (string | null)[] = []
+        policies.set(org, (req) => {
+          expect(new URL(req.url).search).toBe("?os=windows")
+          expect(req.headers.get("x-kilocode-organizationid")).toBeNull()
+          const prior = req.headers.get("if-none-match")
+          seen.push(prior)
+          if (prior === tag) return new Response(null, { status: 304, headers: { etag: tag } })
+          return Response.json(body, { headers: { etag: tag } })
+        })
+        const server = yield* opencode.serve({
+          hostname: "127.0.0.1",
+          env: {
+            ...env,
+            KILO_CONFIG_CONTENT: JSON.stringify({
+              ...testProviderConfig(llm.url),
+              model: "test/test-model",
+              shell,
+              permission: { bash: "allow" },
+            }),
+          },
+          readyTimeoutMs: 60_000,
+        })
+        const req = (path: string, data?: object) =>
+          Effect.promise(async () => {
+            const res = await fetch(server.url + path, {
+              headers: { "x-kilo-directory": home, "content-type": "application/json" },
+              ...(data && { method: "POST", body: JSON.stringify(data) }),
+              signal: AbortSignal.timeout(15_000),
+            })
+            return { status: res.status, body: res.status === 204 ? undefined : await res.json() }
+          })
+        const state = () => req("/permission/policy")
+        const reload = () => req("/instance/reload", {})
+        expect(yield* state()).toMatchObject({
+          status: 200,
+          body: {
+            status: "active",
+            organization: org,
+            client_configuration: {
+              disable_auto_approve: true,
+              disable_client_byok: true,
+              disable_telemetry: true,
+              hide_session_dollar_values: true,
+            },
+          },
+        })
+        expect(yield* reload()).toMatchObject({ status: 200 })
+        expect(seen).toEqual([null, tag])
+
+        tag = '"powershell-tools"'
+        body = {
+          ...fixture,
+          policy: {
+            agent_permissions: fixture.policy.agent_permissions,
+            client_configuration: { disable_auto_approve: true },
+          },
+        }
+        expect(yield* reload()).toMatchObject({ status: 200 })
+
+        const session = yield* req("/session", {})
+        const id = session.body.id
+        if (typeof id !== "string") throw new Error("Missing PowerShell session ID")
+        const commands = {
+          allowed: "Get-ChildItem .",
+          denied: "Get-ChildItem Internal secret",
+          explicit: "Get-Help Get-ChildItem",
+          fallback: "Write-Output HELLO",
+        }
+        yield* llm.tool("bash", { command: commands.allowed, description: "List the current directory" })
+        yield* llm.tool("bash", { command: commands.denied, description: "Read an internal directory" })
+        yield* llm.tool("bash", { command: commands.explicit, description: "Read PowerShell help" })
+        yield* llm.tool("bash", { command: commands.fallback, description: "Exercise the fallback rule" })
+        yield* llm.text("Done")
+        expect(
+          yield* req(`/session/${id}/prompt_async`, {
+            agent: "code",
+            model: { providerID: "test", modelID: "test-model" },
+            parts: [{ type: "text", text: "Run the PowerShell policy checks" }],
+          }),
+        ).toMatchObject({ status: 204 })
+
+        const approval = () =>
+          pollWithTimeout(
+            req("/permission").pipe(
+              Effect.map((result) => {
+                if (!Array.isArray(result.body)) return undefined
+                return result.body.find((item) => item.sessionID === id && item.permission === "bash")
+              }),
+            ),
+            "Timed out waiting for managed PowerShell approval",
+            "30 seconds",
+          )
+        const pending = yield* approval()
+        expect(pending).toMatchObject({
+          patterns: [commands.explicit],
+          managed: { revision: fixture.revision },
+          always: [],
+        })
+        const endpoint = `/permission/${pending.id}/reply`
+        expect(yield* req(endpoint, { reply: "once" })).toMatchObject({ status: 200, body: false })
+        expect(yield* req(endpoint, { reply: "always", interactive: true })).toMatchObject({
+          status: 200,
+          body: false,
+        })
+        expect(yield* req(endpoint, { reply: "once", interactive: true })).toMatchObject({
+          status: 200,
+          body: true,
+        })
+        yield* pollWithTimeout(
+          req("/session/status").pipe(
+            Effect.map((result) => {
+              if (result.status !== 200 || typeof result.body !== "object" || result.body === null) return undefined
+              const status = result.body[id]
+              return status === undefined || status?.type === "idle" ? true : undefined
+            }),
+          ),
+          "Timed out waiting for native PowerShell checks",
+          "30 seconds",
+        )
+        const messages = yield* req(`/session/${id}/message`)
+        const tools = (Array.isArray(messages.body) ? messages.body : [])
+          .flatMap((message) => (Array.isArray(message.parts) ? message.parts : []))
+          .filter((part) => part.type === "tool" && part.tool === "bash")
+          .map((part) => part.state)
+        expect(tools).toMatchObject([
+          { input: { command: commands.allowed }, status: "completed" },
+          {
+            input: { command: commands.denied },
+            status: "error",
+            metadata: { managedPermission: { reason: "denied", denial: { reason: "rule", subject: "command" } } },
+          },
+          { input: { command: commands.explicit }, status: "completed" },
+          { input: { command: commands.fallback }, status: "completed" },
+        ])
+
+        const marker = join(home, "powershell-policy-probe")
+        const dispatch = () =>
+          req(`/session/${id}/shell`, {
+            agent: "code",
+            command: "New-Item -ItemType File -Force -Path ./powershell-policy-probe | Out-Null",
+            model: { providerID: "test", modelID: "test-model" },
+          })
+        for (const [label, next] of [
+          ["managed-v1", { ...neutral, managed: true }],
+          ["future-version", { ...neutral, managed: true, schema_version: 3 }],
+        ] as const) {
+          tag = `"${label}"`
+          body = next
+          expect(yield* reload()).toMatchObject({ status: 503 })
+          expect(yield* state()).toMatchObject({
+            status: 200,
+            body: { status: "unavailable", organization: org, reason: "update-required" },
+          })
+          expect((yield* dispatch()).status).toBeGreaterThanOrEqual(400)
+          expect(existsSync(marker)).toBe(false)
+        }
+
+        tag = '"neutral"'
+        body = neutral
+        expect(yield* reload()).toMatchObject({ status: 200 })
+        expect(yield* state()).toMatchObject({ status: 200, body: { status: "disabled", organization: org } })
+        expect(yield* dispatch()).toMatchObject({ status: 200 })
+        expect(existsSync(marker)).toBe(true)
+      }),
+    120_000,
   )
 }
 
